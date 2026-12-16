@@ -1,0 +1,93 @@
+name: Node runtime canary
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CI: "true"
+  SOURCE_MERGE: 4c61e5fc4bbf26338937929acd34fc16445431c3
+  CI_TEST_BASE: 6498e26ad1b03e4d7126c7bc2525acb6e73bc042
+  WRANGLER_SEND_METRICS: "false"
+
+jobs:
+  shard:
+    name: Node ${{ matrix.node }} shard ${{ matrix.shard }}/2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["24.24.0", "26.15.0"]
+        shard: [1, 2]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: kunickiaj/codemem
+          ref: ${{ env.SOURCE_MERGE }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - name: Verify snapshot and toolchain
+        env:
+          EXPECTED_NODE: ${{ matrix.node }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_MERGE"
+          test "$(git rev-parse HEAD^1)" = "$CI_TEST_BASE"
+          test "$(node -v)" = "v$EXPECTED_NODE"
+          test "$(pnpm -v)" = "12.15.0"
+          test "$(nproc)" = "4"
+          printf 'Image: %s %s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          node -p 'JSON.stringify(process.versions)'
+          lscpu
+          printf '{}\n' > "$RUNNER_TEMP/codemem-config.json"
+          printf 'CODEMEM_CONFIG=%s\n' "$RUNNER_TEMP/codemem-config.json" >> "$GITHUB_ENV"
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Copy viewer static assets
+        run: |
+          mkdir -p packages/viewer-server/static
+          cp packages/ui/static/index.html packages/ui/static/favicon.svg packages/viewer-server/static/
+      - name: Build
+        run: pnpm run build
+      - name: Prepare file reporting
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          source = Path("scripts/ci-changed-tests.mjs").read_text()
+          invocation = '"run", ...flags, ...paths, ...args'
+          assert source.count(invocation) == 1
+          report_flags = ', "--reporter=default", "--reporter=json", "--outputFile.json=" + process.env.VITEST_CANARY_REPORT'
+          target = Path(os.environ["RUNNER_TEMP"]) / "ci-changed-tests.mjs"
+          target.write_text(source.replace(invocation, invocation + report_flags))
+          PY
+      - name: Test shard
+        env:
+          CI_TEST_SHARD: ${{ matrix.shard }}/2
+          VITEST_CANARY_REPORT: ${{ runner.temp }}/canary-report.json
+        run: env -u CODEMEM_SYNC_COORDINATOR_ADMIN_SECRET -u CODEMEM_SYNC_COORDINATOR_URL node "$RUNNER_TEMP/ci-changed-tests.mjs" test:ci:parallel
+      - name: Record executed files
+        if: always()
+        run: |
+          jq -e '.testResults | length > 0' "$RUNNER_TEMP/canary-report.json" > /dev/null
+          jq -r '.testResults[].name' "$RUNNER_TEMP/canary-report.json" |
+            sed "s|^$GITHUB_WORKSPACE/||" | LC_ALL=C sort -u > "$RUNNER_TEMP/canary-files.txt"
+          wc -l "$RUNNER_TEMP/canary-files.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: files-node-${{ matrix.node }}-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/canary-files.txt
+          if-no-files-found: error
+          retention-days: 7
